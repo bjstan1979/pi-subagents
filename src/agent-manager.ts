@@ -1113,6 +1113,8 @@ export class AgentManager {
             // what a human reads, so the note still belongs on it.
             record.result = (record.result ?? "") +
               `\n\n---\nChanges saved to branch \`${wtResult.branch}\`${repoNote}. Merge with: \`git merge ${wtResult.branch}\`${customCwd !== undefined ? ` (run in \`${baseCwd}\`)` : ""}`;
+          } else if (wtResult.error && wtResult.path) {
+            record.result = (record.result ?? "") + `\n\n---\n${worktreeKeptNote(wtResult)}`;
           }
           };
           if (this.retained(id)) this.deferredCleanup.set(id, cleanup);
@@ -1147,6 +1149,14 @@ export class AgentManager {
           try {
             const wtResult = await cleanupWorktree(pi, baseCwd, worktree, record.description);
             record.worktreeResult = wtResult;
+            // A failed or stopped run can still have edited files. They were
+            // committed to a branch (or, when that failed, the worktree was
+            // kept), but only the success path ever said where, so the work was
+            // effectively lost even though it was on disk.
+            const note = wtResult.hasChanges && wtResult.branch
+              ? `Partial changes saved to branch \`${wtResult.branch}\`${customCwd !== undefined ? ` in \`${baseCwd}\`` : ""}.`
+              : wtResult.error && wtResult.path ? worktreeKeptNote(wtResult) : undefined;
+            if (note) record.error = record.error ? `${record.error}\n${note}` : note;
           } catch { /* ignore cleanup errors */ }
           };
           if (this.retained(id)) this.deferredCleanup.set(id, cleanup);
@@ -1942,4 +1952,9 @@ export class AgentManager {
     // here never runs at all. Bounded — each call carries its own ceiling, concurrently.
     await Promise.all(sessions.map(session => shutdownChildSession(session)));
   }
+}
+
+/** Shown when a worktree with unsaved work had to be kept because saving it to a branch failed. */
+function worktreeKeptNote(result: { path?: string; error?: string }): string {
+  return `Changes could not be saved to a branch (${result.error}). The worktree was kept at \`${result.path}\` so nothing was lost; commit or copy the changes from there, then remove it with \`git worktree remove --force ${result.path}\`.`;
 }

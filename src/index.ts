@@ -2733,10 +2733,13 @@ Terse command-style prompts produce shallow, generic work.
       };
 
       // Animate spinner at ~80ms (smooth rotation through 10 braille frames)
-      const spinnerInterval = setInterval(() => {
+      // print and json modes have no live renderer: in json mode every tick
+      // became a tool_execution_update line on stdout, about 12 per second per
+      // foreground agent. Real progress still streams from the activity tracker.
+      const spinnerInterval = ctx.hasUI ? setInterval(() => {
         spinnerFrame++;
         streamUpdate();
-      }, 80);
+      }, 80) : undefined;
 
       streamUpdate();
 

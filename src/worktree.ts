@@ -57,8 +57,14 @@ export interface WorktreeCleanupResult {
   hasChanges: boolean;
   /** Branch name if changes were committed. */
   branch?: string;
-  /** Worktree path if it was kept. */
+  /** Worktree path. When `error` is set the worktree was kept here, not removed. */
   path?: string;
+  /**
+   * Set when the worktree may hold work that could not be saved to a branch: the
+   * commit or branch creation failed, or its state could not be read. The
+   * worktree is then left on disk at `path` instead of being force-removed.
+   */
+  error?: string;
 }
 
 /**
@@ -132,17 +138,21 @@ export async function cleanupWorktree(
     return { hasChanges: false };
   }
 
+  // The worktree is removed only once it is proven clean or its work is on a
+  // branch. The old catch-all force-removed it on *any* failure, so a commit
+  // that failed (no user.email in a container or CI image, an unavailable
+  // signing key, `git add` outliving its timeout on a large tree) destroyed the
+  // agent's edits and reported "no changes" to the parent.
+  let hasChanges = false;
   try {
-    // Check for uncommitted changes in the worktree
-    const status = await git(pi, worktree.path, ["status", "--porcelain"], 10000);
+    const status = await git(pi, worktree.path, ["status", "--porcelain"], 30000);
 
     if (status) {
-      // Changes exist — stage, commit, and create a branch
-      await git(pi, worktree.path, ["add", "-A"], 10000);
+      hasChanges = true;
+      await git(pi, worktree.path, ["add", "-A"], 120000);
       // Truncate description for commit message (no shell sanitization needed — pi.exec uses argv)
       const safeDesc = agentDescription.slice(0, 200);
-      const commitMsg = `pi-agent: ${safeDesc}`;
-      await git(pi, worktree.path, ["commit", "--no-verify", "-m", commitMsg], 10000);
+      await commitChanges(pi, worktree.path, `pi-agent: ${safeDesc}`);
     } else {
       const currentSha = await git(pi, worktree.path, ["rev-parse", "HEAD"], 5000);
 
@@ -151,6 +161,8 @@ export async function cleanupWorktree(
         await removeWorktree(pi, cwd, worktree.path);
         return { hasChanges: false };
       }
+      // The agent committed on the detached HEAD itself.
+      hasChanges = true;
     }
 
     // Create a branch pointing to the worktree's HEAD.
@@ -174,10 +186,33 @@ export async function cleanupWorktree(
       branch: worktree.branch,
       path: worktree.path,
     };
-  } catch {
-    // Best effort cleanup on error
-    try { await removeWorktree(pi, cwd, worktree.path); } catch { /* ignore */ }
-    return { hasChanges: false };
+  } catch (error) {
+    // Work that is not on a branch (or a state that could not be read) stays
+    // on disk; the caller tells the user where it is.
+    const message = (error instanceof Error ? error.message : String(error)).split("\n")[0]!.trim();
+    return { hasChanges, path: worktree.path, error: message.slice(0, 300) || "git failed" };
+  }
+}
+
+/**
+ * Commit what is staged. If that fails and the repository has no committer
+ * identity configured (the usual state of a container or CI image), retry once
+ * with a fallback identity for only the missing keys. Any other failure is
+ * rethrown, and `cleanupWorktree` keeps the worktree.
+ */
+async function commitChanges(pi: ExtensionAPI, worktreePath: string, message: string): Promise<void> {
+  const args = ["commit", "--no-verify", "-m", message];
+  try {
+    await git(pi, worktreePath, args, 30000);
+  } catch (error) {
+    const fallback: string[] = [];
+    for (const [key, value] of [["user.name", "pi-agent"], ["user.email", "pi-agent@localhost"]] as const) {
+      let configured = "";
+      try { configured = await git(pi, worktreePath, ["config", key], 5000); } catch { /* unset */ }
+      if (!configured) fallback.push("-c", `${key}=${value}`);
+    }
+    if (!fallback.length) throw error;
+    await git(pi, worktreePath, [...fallback, ...args], 30000);
   }
 }
 

@@ -49,3 +49,27 @@ npx vitest run test/child-context.test.ts test/mention-clone.test.ts test/agent-
 ## Acceptance boundary
 
 Unit suites include real SDK/faux-provider integration, but are not a real-model/provider acceptance run. Real-environment acceptance remains incomplete pending an isolated installed candidate session on the normal model/provider path. Live settings have not been modified; do not interpret passing mocks or faux-provider runs as live activation approval. The final full-suite/build terminal output was inspected and passed; this does not waive the real-provider acceptance gate.
+
+## Review follow-up 2 (independent audit of local.12-review)
+
+- **Worktree work is never deleted on a failed save (`worktree.ts`)** — `cleanupWorktree`
+  force-removed the worktree on *any* error, so when `git commit` failed (no
+  `user.email` in a container or CI image, an unavailable signing key, `git add`
+  outliving its 10 s timeout) the agent's edits were destroyed and the parent was
+  told "no changes". The worktree is now removed only when it is proven clean or
+  its work is on a branch; otherwise it is kept and `{ hasChanges, path, error }`
+  is returned. A missing committer identity is retried once with a fallback
+  (`pi-agent <pi-agent@localhost>`) for only the missing keys. Timeouts for
+  `status`/`add`/`commit` were raised to 30/120/30 s. The test that asserted
+  `hasChanges: false` after a failed commit pinned the bug and was rewritten.
+- **The caller is told where the work is (`agent-manager.ts`)** — a kept worktree is
+  named in the result; a failed or stopped run whose edits were saved now names
+  the branch in `record.error` (only the success path did before).
+- **Schedule lock (`schedule-store.ts`)** — an empty or garbled lock file (holder
+  died between creating and writing it) parsed as NaN and was never reclaimed, so
+  every later change failed after a 5 s busy-wait. It is reclaimed once older than
+  10 s; EPERM counts as a live holder; retries sleep with `Atomics.wait` instead
+  of spinning. A corrupt store is copied to `<file>.corrupt-<ts>` before the next
+  save overwrites it.
+- **Foreground spinner (`index.ts`)** — the 80 ms animation is not started in
+  `print`/`json` modes, where each tick was a `tool_execution_update` on stdout.

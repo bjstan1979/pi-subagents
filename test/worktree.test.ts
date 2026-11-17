@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -419,9 +419,13 @@ describe("cleanupWorktree — failure path", () => {
     expect(result.branch).toBeUndefined();
   });
 
-  it("reports no changes when the preservation commit fails", async () => {
+  it("keeps the worktree and reports where it is when the preservation commit fails", async () => {
     // `git commit` failing resolves with a non-zero code rather than throwing,
     // so the outer catch is only reached if the result is inspected.
+    //
+    // This test used to assert `hasChanges: false`, which pinned the bug: the
+    // catch-all force-removed the worktree, so the agent's uncommitted work was
+    // deleted and the parent was told nothing had changed.
     const wt = (await createWorktree(pi, repoDir, "commit-fails"))!;
     writeFileSync(join(wt.path, "work.txt"), "agent output");
 
@@ -432,8 +436,56 @@ describe("cleanupWorktree — failure path", () => {
       "commit fails",
     );
 
-    expect(result.hasChanges).toBe(false);
+    expect(result.hasChanges).toBe(true);
     expect(result.branch).toBeUndefined();
+    expect(result.path).toBe(wt.path);
+    expect(result.error).toBe("boom");
+    expect(readFileSync(join(wt.path, "work.txt"), "utf-8")).toBe("agent output");
+    try { execFileSync("git", ["worktree", "remove", "--force", wt.path], { cwd: repoDir, stdio: "pipe" }); } catch { /* ignore */ }
+  });
+
+  it("keeps a worktree whose state cannot be read instead of deleting it", async () => {
+    const wt = (await createWorktree(pi, repoDir, "status-fails"))!;
+    writeFileSync(join(wt.path, "work.txt"), "agent output");
+
+    const result = await cleanupWorktree(
+      failingPi(args => args[0] === "status", { code: 128, killed: false }),
+      repoDir,
+      wt,
+      "status fails",
+    );
+
+    expect(result.path).toBe(wt.path);
+    expect(result.error).toBeDefined();
+    expect(existsSync(join(wt.path, "work.txt"))).toBe(true);
+    try { execFileSync("git", ["worktree", "remove", "--force", wt.path], { cwd: repoDir, stdio: "pipe" }); } catch { /* ignore */ }
+  });
+
+  it("commits with a fallback identity when the repository has none", async () => {
+    // A container or CI image usually has no user.name/user.email. The commit
+    // failed there, and the old cleanup then deleted the work.
+    execFileSync("git", ["config", "--unset", "user.email"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["config", "--unset", "user.name"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["config", "user.useConfigOnly", "true"], { cwd: repoDir, stdio: "pipe" });
+    const saved = { global: process.env.GIT_CONFIG_GLOBAL, nosystem: process.env.GIT_CONFIG_NOSYSTEM };
+    process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    try {
+      const wt = (await createWorktree(pi, repoDir, "no-identity"))!;
+      writeFileSync(join(wt.path, "work.txt"), "agent output");
+
+      const result = await cleanupWorktree(pi, repoDir, wt, "no identity");
+
+      expect(result.error).toBeUndefined();
+      expect(result.hasChanges).toBe(true);
+      expect(result.branch).toBe("pi-agent-no-identity");
+      const author = execFileSync("git", ["log", "-1", "--format=%an <%ae>", result.branch!], { cwd: repoDir, stdio: "pipe" }).toString().trim();
+      expect(author).toBe("pi-agent <pi-agent@localhost>");
+      expect(existsSync(wt.path)).toBe(false);
+    } finally {
+      if (saved.global === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = saved.global;
+      if (saved.nosystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = saved.nosystem;
+    }
   });
 
   it("creates the branch BEFORE removing the worktree, so a removal failure cannot lose commits", async () => {

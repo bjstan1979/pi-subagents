@@ -5,7 +5,7 @@
  * load/save, parse-error self-heal, stale-lock recovery.
  */
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -175,5 +175,41 @@ describe("ScheduleStore", () => {
     store.remove(job.id);
     store.deleteFileIfEmpty();
     expect(existsSync(file)).toBe(false);
+  });
+});
+
+describe("ScheduleStore — lock and corruption recovery (review follow-up)", () => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "pi-sched-followup-")); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it("reclaims an old lock file that holds no pid", () => {
+    // A holder that died between creating the lock and writing its pid left an
+    // empty file. parseInt("") is NaN, so it was never treated as stale and
+    // every later mutation failed after a 5 s busy-wait.
+    const file = join(dir, "s.json");
+    const store = new ScheduleStore(file);
+    writeFileSync(file + ".lock", "");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(file + ".lock", old, old);
+
+    const started = Date.now();
+    store.add(makeJob({ id: "after-crash" }));
+
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(store.get("after-crash")).toBeDefined();
+    expect(existsSync(file + ".lock")).toBe(false);
+  });
+
+  it("keeps a copy of a corrupt store before the next save overwrites it", () => {
+    const file = join(dir, "s.json");
+    writeFileSync(file, "{ truncated");
+    const store = new ScheduleStore(file);
+    store.add(makeJob({ id: "fresh" }));
+
+    const copies = readdirSync(dir).filter((name) => name.startsWith("s.json.corrupt-"));
+    expect(copies).toHaveLength(1);
+    expect(readFileSync(join(dir, copies[0]!), "utf-8")).toBe("{ truncated");
+    expect(JSON.parse(readFileSync(file, "utf-8")).jobs[0].id).toBe("fresh");
   });
 });

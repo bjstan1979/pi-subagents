@@ -10,15 +10,43 @@
  * from disk, applies the change, atomic-writes via temp+rename, releases.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ScheduledSubagent, ScheduleStoreData } from "./types.js";
 
 const LOCK_RETRY_MS = 50;
 const LOCK_MAX_RETRIES = 100;
 
+/** A lock file without a readable pid is reclaimed once it is this old. */
+const UNREADABLE_LOCK_STALE_MS = 10_000;
+
 function isProcessRunning(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch { return false; }
+  // EPERM: the process exists but belongs to another user. Treating that as
+  // "dead" removed a lock a live process still held.
+  try { process.kill(pid, 0); return true; } catch (e: any) { return e?.code === "EPERM"; }
+}
+
+/** Wait without spinning the CPU; the store's API is synchronous. */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Whether an existing lock may be taken over. A pid that is no longer running is
+ * stale at once. A lock with no readable pid (its holder died between creating
+ * the file and writing to it, or the file was damaged) used to parse as NaN and
+ * was never reclaimed, so every later change to this session's schedules failed
+ * after a 5 s busy-wait. It is now reclaimed once it is old enough that a live
+ * holder would long since have written its pid.
+ */
+function lockIsStale(lockPath: string): boolean {
+  try {
+    const raw = readFileSync(lockPath, "utf-8").trim();
+    if (/^[1-9]\d*$/.test(raw)) return !isProcessRunning(Number(raw));
+    return Date.now() - statSync(lockPath).mtimeMs > UNREADABLE_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
 }
 
 function acquireLock(lockPath: string): void {
@@ -28,15 +56,11 @@ function acquireLock(lockPath: string): void {
       return;
     } catch (e: any) {
       if (e.code === "EEXIST") {
-        try {
-          const pid = parseInt(readFileSync(lockPath, "utf-8"), 10);
-          if (pid && !isProcessRunning(pid)) {
-            unlinkSync(lockPath);
-            continue;
-          }
-        } catch { /* ignore — try again */ }
-        const start = Date.now();
-        while (Date.now() - start < LOCK_RETRY_MS) { /* busy wait */ }
+        if (lockIsStale(lockPath)) {
+          try { unlinkSync(lockPath); } catch { /* another process reclaimed it first */ }
+          continue;
+        }
+        sleepSync(LOCK_RETRY_MS);
         continue;
       }
       throw e;
@@ -58,6 +82,7 @@ export class ScheduleStore {
   private filePath: string;
   private lockPath: string;
   private jobs = new Map<string, ScheduledSubagent>();
+  private corruptPreserved = false;
 
   constructor(filePath: string) {
     this.filePath = filePath;
@@ -77,7 +102,18 @@ export class ScheduleStore {
       const data: ScheduleStoreData = JSON.parse(readFileSync(this.filePath, "utf-8"));
       this.jobs.clear();
       for (const j of data.jobs ?? []) this.jobs.set(j.id, j);
-    } catch { /* corrupt — start fresh, next save rewrites */ }
+    } catch {
+      // Corrupt — start fresh, next save rewrites. On a first load the cache is
+      // empty, so that rewrite used to discard every schedule the file still
+      // held without a trace. Keep a copy beside it first.
+      this.preserveCorruptFile();
+    }
+  }
+
+  private preserveCorruptFile(): void {
+    if (this.corruptPreserved) return;
+    this.corruptPreserved = true;
+    try { copyFileSync(this.filePath, `${this.filePath}.corrupt-${Date.now()}`); } catch { /* best effort */ }
   }
 
   /** Atomic write via temp file + rename (POSIX-atomic). */
