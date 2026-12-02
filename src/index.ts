@@ -3344,6 +3344,7 @@ Terse command-style prompts produce shallow, generic work.
             signal,
           );
         }
+        await abortable(manager.awaitStartup(record.id).catch(() => {}), signal);
         if (record.promise) await abortable(record.promise, signal);
       }
 

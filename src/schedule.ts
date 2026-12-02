@@ -450,8 +450,8 @@ export class SubagentScheduler {
       };
     }
     try {
-      // Croner validates by construction.
-      new Cron(expr, () => {});
+      // Croner validates by construction; paused avoids arming a live timer.
+      new Cron(expr, { paused: true });
       return { valid: true };
     } catch (e) {
       return { valid: false, error: e instanceof Error ? e.message : "Invalid cron expression" };

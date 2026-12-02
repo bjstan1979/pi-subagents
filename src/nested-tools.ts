@@ -420,6 +420,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         while (record.status === "queued") {
           await abortable(new Promise<void>(resolve => setTimeout(resolve, 250)), signal);
         }
+        await abortable(context.manager.awaitStartup(record.id).catch(() => {}), signal);
         if (record.promise) await abortable(record.promise, signal);
       }
       return textResult(formatRecord(record, "fetched"), record.status === "error");
